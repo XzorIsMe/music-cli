@@ -1,15 +1,37 @@
 #!/usr/bin/env sh
 # music-cli installer for Linux
-# Usage: curl -fsSL https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.sh | sh
+# Usage: curl -fsSL https://raw.githubusercontent.com/XzorIsMe/music-cli/main/install.sh | sh
 
 set -eu
 
-OWNER="noobsera13-hash"
+OWNER="XzorIsMe"
 REPO="music-cli"
 BIN_DIR="${HOME}/.local/bin"
 BIN_PATH="${BIN_DIR}/music"
 
 ARCH="$(uname -m)"
+
+# Если это Arch Linux (есть pacman) и архитектура x86_64 — ставим .pkg.tar.zst
+if command -v pacman >/dev/null 2>&1 && { [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "amd64" ]; }; then
+    echo "Arch Linux detected. Fetching latest .pkg.tar.zst..."
+    PKG_URL="$(curl -fsSL "https://api.github.com/repos/${OWNER}/${REPO}/releases/latest" \
+      | grep -oE 'https://[^"]+\.pkg\.tar\.zst' | head -n1 || true)"
+
+    if [ -n "$PKG_URL" ]; then
+        TMP_PKG="/tmp/$(basename "$PKG_URL")"
+        echo "Downloading $(basename "$PKG_URL")..."
+        curl -fsSL "$PKG_URL" -o "$TMP_PKG"
+        echo "Installing package via pacman..."
+        sudo pacman -U --noconfirm "$TMP_PKG"
+        rm -f "$TMP_PKG"
+        echo "Done! Run: music"
+        exit 0
+    else
+        echo "Warning: .pkg.tar.zst not found in latest release, falling back to binary..." >&2
+    fi
+fi
+
+# Стандартная установка бинарника для остальных Linux
 case "$ARCH" in
     x86_64|amd64)
         ASSET="music-linux-x86_64"
