@@ -1,10 +1,10 @@
 # music-cli installer for Windows (PowerShell)
-# Usage: irm https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.ps1 | iex
+# Usage: irm https://raw.githubusercontent.com/XzorIsMe/music-cli/main/install.ps1 | iex
 
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$Owner = "noobsera13-hash"
+$Owner = "XzorIsMe"
 $Repo = "music-cli"
 $BinDir = Join-Path $env:LOCALAPPDATA "music-cli"
 $ExePath = Join-Path $BinDir "music.exe"
