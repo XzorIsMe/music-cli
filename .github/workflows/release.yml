@@ -56,15 +56,16 @@ jobs:
             cd '$GITHUB_WORKSPACE/build-pkg'
             cat << 'EOF' > PKGBUILD
           pkgname=music-cli
-          pkgver=\${GITHUB_REF_NAME#v}
-          [[ \"\$pkgver\" == \"\$GITHUB_REF_NAME\" ]] && pkgver=0.1.0
+          pkgver=${GITHUB_REF_NAME#v}
+          [[ "$pkgver" == "$GITHUB_REF_NAME" ]] && pkgver=0.1.0
           pkgrel=1
           pkgdesc='Terminal music player'
           arch=('x86_64')
           license=('MIT')
           depends=('alsa-lib')
           makedepends=('rust' 'pkgconf')
-          source=(\"music-cli::git+file://$GITHUB_WORKSPACE\")
+          options=('!lto')
+          source=("music-cli::git+file://$GITHUB_WORKSPACE")
           sha256sums=('SKIP')
 
           build() {
