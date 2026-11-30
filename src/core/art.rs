@@ -1,0 +1,1005 @@
+use crate::core::fft::NUM_BANDS;
+use crate::core::types::{CoverMode, GlyphPalette, TrackId, TrackSource};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use image::imageops::FilterType;
+use image::{DynamicImage, GenericImageView, RgbaImage};
+use lofty::file::TaggedFileExt;
+use lofty::picture::PictureType;
+use lofty::probe::Probe;
+use std::f32::consts::{PI, TAU};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const TEX_SIZE: u32 = 192;
+
+/// Shape-aware 6-region ASCII glyph dictionary: [top-L, top-R, mid-L, mid-R, bot-L, bot-R].
+/// Matching a 2x3 brightness vector per terminal cell recovers diagonal edges, curves, faces, and text
+/// with 6x higher spatial clarity than 1D luminance ramps — with pure foreground glyphs (no bg fill).
+struct ShapeGlyph {
+    ch: char,
+    w: [f32; 6],
+}
+
+const SHAPE_GLYPHS: &[ShapeGlyph] = &[
+    // Dots & sparse accents
+    ShapeGlyph { ch: '.', w: [0.00, 0.00, 0.00, 0.00, 0.18, 0.18] },
+    ShapeGlyph { ch: ',', w: [0.00, 0.00, 0.00, 0.00, 0.12, 0.30] },
+    ShapeGlyph { ch: '`', w: [0.28, 0.04, 0.00, 0.00, 0.00, 0.00] },
+    ShapeGlyph { ch: '\'', w: [0.16, 0.24, 0.00, 0.00, 0.00, 0.00] },
+    ShapeGlyph { ch: '"', w: [0.34, 0.34, 0.00, 0.00, 0.00, 0.00] },
+    ShapeGlyph { ch: '^', w: [0.36, 0.36, 0.10, 0.10, 0.00, 0.00] },
+    ShapeGlyph { ch: '_', w: [0.00, 0.00, 0.00, 0.00, 0.48, 0.48] },
+    ShapeGlyph { ch: '-', w: [0.00, 0.00, 0.34, 0.34, 0.00, 0.00] },
+    ShapeGlyph { ch: '~', w: [0.08, 0.08, 0.36, 0.36, 0.04, 0.04] },
+    ShapeGlyph { ch: ':', w: [0.06, 0.06, 0.28, 0.28, 0.22, 0.22] },
+    ShapeGlyph { ch: ';', w: [0.04, 0.04, 0.26, 0.26, 0.24, 0.36] },
+    ShapeGlyph { ch: '=', w: [0.06, 0.06, 0.52, 0.52, 0.14, 0.14] },
+    // Diagonals & verticals
+    ShapeGlyph { ch: '/', w: [0.05, 0.58, 0.28, 0.34, 0.58, 0.05] },
+    ShapeGlyph { ch: '\\', w: [0.58, 0.05, 0.34, 0.28, 0.05, 0.58] },
+    ShapeGlyph { ch: '|', w: [0.28, 0.28, 0.42, 0.42, 0.28, 0.28] },
+    ShapeGlyph { ch: '!', w: [0.34, 0.34, 0.36, 0.36, 0.24, 0.24] },
+    ShapeGlyph { ch: '(', w: [0.12, 0.42, 0.46, 0.10, 0.12, 0.42] },
+    ShapeGlyph { ch: ')', w: [0.42, 0.12, 0.10, 0.46, 0.42, 0.12] },
+    ShapeGlyph { ch: '[', w: [0.58, 0.22, 0.56, 0.06, 0.58, 0.22] },
+    ShapeGlyph { ch: ']', w: [0.22, 0.58, 0.06, 0.56, 0.22, 0.58] },
+    ShapeGlyph { ch: '<', w: [0.08, 0.46, 0.52, 0.12, 0.08, 0.46] },
+    ShapeGlyph { ch: '>', w: [0.46, 0.08, 0.12, 0.52, 0.46, 0.08] },
+    // Asymmetric shapes (corners, halves, curves)
+    ShapeGlyph { ch: 'r', w: [0.06, 0.08, 0.58, 0.42, 0.48, 0.06] },
+    ShapeGlyph { ch: '7', w: [0.64, 0.68, 0.14, 0.52, 0.36, 0.14] },
+    ShapeGlyph { ch: 'L', w: [0.56, 0.04, 0.56, 0.06, 0.68, 0.58] },
+    ShapeGlyph { ch: 'J', w: [0.06, 0.56, 0.08, 0.56, 0.54, 0.64] },
+    ShapeGlyph { ch: 'T', w: [0.68, 0.68, 0.32, 0.32, 0.28, 0.28] },
+    ShapeGlyph { ch: 'Y', w: [0.62, 0.62, 0.44, 0.44, 0.26, 0.26] },
+    ShapeGlyph { ch: 'v', w: [0.06, 0.06, 0.54, 0.54, 0.38, 0.38] },
+    ShapeGlyph { ch: 'n', w: [0.06, 0.06, 0.62, 0.62, 0.52, 0.52] },
+    ShapeGlyph { ch: 'u', w: [0.04, 0.04, 0.52, 0.52, 0.64, 0.64] },
+    ShapeGlyph { ch: 'c', w: [0.06, 0.06, 0.62, 0.34, 0.58, 0.38] },
+    ShapeGlyph { ch: 'o', w: [0.08, 0.08, 0.62, 0.62, 0.60, 0.60] },
+    ShapeGlyph { ch: 'd', w: [0.08, 0.62, 0.58, 0.68, 0.62, 0.68] },
+    ShapeGlyph { ch: 'b', w: [0.62, 0.08, 0.68, 0.58, 0.68, 0.62] },
+    ShapeGlyph { ch: 'p', w: [0.10, 0.08, 0.68, 0.58, 0.66, 0.24] },
+    ShapeGlyph { ch: 'q', w: [0.08, 0.10, 0.58, 0.68, 0.24, 0.66] },
+    ShapeGlyph { ch: 'P', w: [0.76, 0.64, 0.74, 0.54, 0.58, 0.08] },
+    ShapeGlyph { ch: 'F', w: [0.76, 0.68, 0.72, 0.48, 0.56, 0.06] },
+    ShapeGlyph { ch: '+', w: [0.16, 0.16, 0.62, 0.62, 0.20, 0.20] },
+    ShapeGlyph { ch: '*', w: [0.56, 0.56, 0.58, 0.58, 0.14, 0.14] },
+    // High-density solids
+    ShapeGlyph { ch: 'X', w: [0.68, 0.68, 0.66, 0.66, 0.68, 0.68] },
+    ShapeGlyph { ch: 'H', w: [0.70, 0.70, 0.80, 0.80, 0.70, 0.70] },
+    ShapeGlyph { ch: '%', w: [0.78, 0.42, 0.56, 0.56, 0.42, 0.78] },
+    ShapeGlyph { ch: '#', w: [0.80, 0.80, 0.88, 0.88, 0.80, 0.80] },
+    ShapeGlyph { ch: 'M', w: [0.88, 0.88, 0.86, 0.86, 0.74, 0.74] },
+    ShapeGlyph { ch: 'W', w: [0.74, 0.74, 0.86, 0.86, 0.88, 0.88] },
+    ShapeGlyph { ch: '@', w: [0.92, 0.92, 0.98, 0.98, 0.92, 0.92] },
+];
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Rgb {
+    pub const BLACK: Self = Self { r: 0, g: 0, b: 0 };
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AsciiCell {
+    pub ch: char,
+    pub fg: Rgb,
+    pub bg: Option<Rgb>,
+}
+
+impl Default for AsciiCell {
+    fn default() -> Self {
+        Self {
+            ch: ' ',
+            fg: Rgb::BLACK,
+            bg: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AsciiFrame {
+    pub width: usize,
+    pub height: usize,
+    pub cells: Vec<AsciiCell>,
+}
+
+impl AsciiFrame {
+    pub fn resize(&mut self, width: usize, height: usize) {
+        self.width = width;
+        self.height = height;
+        let len = width * height;
+        if self.cells.len() != len {
+            self.cells.resize(len, AsciiCell::default());
+        } else {
+            self.cells.fill(AsciiCell::default());
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CoverTexture {
+    pub track_id: TrackId,
+    pub size: u32,
+    /// Linear RGB float pixels [r, g, b] in 0.0..=1.0
+    pub pixels: Vec<[f32; 3]>,
+    pub accent: [f32; 3],
+    pub accent_secondary: [f32; 3],
+}
+
+impl CoverTexture {
+    pub fn from_image(track_id: TrackId, img: &DynamicImage) -> Self {
+        let (w, h) = img.dimensions();
+        let side = w.min(h).max(1);
+        let cropped = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+        let resized: RgbaImage = cropped
+            .resize_exact(TEX_SIZE, TEX_SIZE, FilterType::Lanczos3)
+            .to_rgba8();
+
+        let mut raw = Vec::with_capacity((TEX_SIZE * TEX_SIZE) as usize);
+        let mut bright_colors: Vec<[f32; 3]> = Vec::new();
+
+        for px in resized.pixels() {
+            let mut lin = [
+                srgb_to_linear(px[0]),
+                srgb_to_linear(px[1]),
+                srgb_to_linear(px[2]),
+            ];
+            lin = boost_saturation(lin, 1.22);
+            raw.push(lin);
+
+            let mx = lin[0].max(lin[1]).max(lin[2]);
+            let mn = lin[0].min(lin[1]).min(lin[2]);
+            let sat = if mx > 0.05 { (mx - mn) / mx } else { 0.0 };
+            if mx > 0.18 && sat > 0.22 {
+                bright_colors.push(lin);
+            }
+        }
+
+        // Unsharp mask for crisp edges in pure ASCII & HD
+        let pixels = sharpen_linear(&raw, TEX_SIZE as usize, TEX_SIZE as usize, 0.55);
+
+        let (accent, accent_secondary) = extract_accents(&bright_colors, track_id);
+        Self {
+            track_id,
+            size: TEX_SIZE,
+            pixels,
+            accent,
+            accent_secondary,
+        }
+    }
+
+    pub fn procedural(track_id: TrackId) -> Self {
+        let hue1 = ((track_id % 360) as f32) / 360.0;
+        let hue2 = (hue1 + 0.36) % 1.0;
+        let c1 = hsv_to_linear(hue1, 0.78, 0.85);
+        let c2 = hsv_to_linear(hue2, 0.82, 0.75);
+
+        let mut pixels = Vec::with_capacity((TEX_SIZE * TEX_SIZE) as usize);
+        let half = TEX_SIZE as f32 * 0.5;
+        for y in 0..TEX_SIZE {
+            for x in 0..TEX_SIZE {
+                let nx = (x as f32 - half) / half;
+                let ny = (y as f32 - half) / half;
+                let r = (nx * nx + ny * ny).sqrt();
+                let a = ny.atan2(nx);
+                let swirl = ((r * 7.5 - a * 2.0).sin() * 0.5 + 0.5).powf(1.4);
+                let ring = ((r * 14.0).cos() * 0.5 + 0.5) * 0.35;
+                let t = (swirl * 0.75 + ring).clamp(0.0, 1.0);
+                let radial = (1.05 - r * 0.65).clamp(0.15, 1.0);
+                let col = [
+                    (c1[0] * (1.0 - t) + c2[0] * t) * radial,
+                    (c1[1] * (1.0 - t) + c2[1] * t) * radial,
+                    (c1[2] * (1.0 - t) + c2[2] * t) * radial,
+                ];
+                pixels.push(col);
+            }
+        }
+        Self {
+            track_id,
+            size: TEX_SIZE,
+            pixels,
+            accent: c1,
+            accent_secondary: c2,
+        }
+    }
+
+    #[inline]
+    pub fn sample_uv(&self, u: f32, v: f32) -> [f32; 3] {
+        let s = self.size as f32;
+        let fx = (u.clamp(0.0, 0.9999) * (s - 1.0)).clamp(0.0, s - 1.001);
+        let fy = (v.clamp(0.0, 0.9999) * (s - 1.0)).clamp(0.0, s - 1.001);
+        let x0 = fx as u32;
+        let y0 = fy as u32;
+        let x1 = (x0 + 1).min(self.size - 1);
+        let y1 = (y0 + 1).min(self.size - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+
+        let sz = self.size as usize;
+        let c00 = self.pixels[y0 as usize * sz + x0 as usize];
+        let c10 = self.pixels[y0 as usize * sz + x1 as usize];
+        let c01 = self.pixels[y1 as usize * sz + x0 as usize];
+        let c11 = self.pixels[y1 as usize * sz + x1 as usize];
+
+        let mut out = [0.0f32; 3];
+        for i in 0..3 {
+            let top = c00[i] * (1.0 - tx) + c10[i] * tx;
+            let bot = c01[i] * (1.0 - tx) + c11[i] * tx;
+            out[i] = top * (1.0 - ty) + bot * ty;
+        }
+        out
+    }
+}
+
+pub struct ArtRequest {
+    pub track_id: TrackId,
+    pub source: TrackSource,
+}
+
+pub struct ArtLoaded {
+    pub track_id: TrackId,
+    pub texture: Arc<CoverTexture>,
+}
+
+pub fn spawn_art_worker() -> (Sender<ArtRequest>, Receiver<ArtLoaded>) {
+    let (req_tx, req_rx) = bounded::<ArtRequest>(16);
+    let (res_tx, res_rx) = bounded::<ArtLoaded>(16);
+
+    std::thread::Builder::new()
+        .name("art-loader".into())
+        .spawn(move || {
+            while let Ok(mut req) = req_rx.recv() {
+                while let Ok(newer) = req_rx.try_recv() {
+                    req = newer;
+                }
+                let tex = load_cover_for_source(req.track_id, &req.source);
+                let _ = res_tx.send(ArtLoaded {
+                    track_id: req.track_id,
+                    texture: Arc::new(tex),
+                });
+            }
+        })
+        .ok();
+
+    (req_tx, res_rx)
+}
+
+fn load_cover_for_source(track_id: TrackId, source: &TrackSource) -> CoverTexture {
+    match source {
+        TrackSource::Local(path) => {
+            if let Some(img) = load_embedded_picture(path).or_else(|| load_folder_picture(path)) {
+                return CoverTexture::from_image(track_id, &img);
+            }
+        }
+        TrackSource::HttpVod {
+            cover_url: Some(url),
+            ..
+        } => {
+            if let Some(img) = load_http_picture(url) {
+                return CoverTexture::from_image(track_id, &img);
+            }
+        }
+        TrackSource::HttpVod { cover_url: None, .. } | TrackSource::LiveStream { .. } => {}
+    }
+    CoverTexture::procedural(track_id)
+}
+
+fn load_http_picture(url: &str) -> Option<DynamicImage> {
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(6)))
+        .user_agent("term-player/0.1")
+        .build()
+        .new_agent();
+    let mut resp = agent.get(url).call().ok()?;
+    let mut bytes = Vec::new();
+    use std::io::Read;
+    resp.body_mut().as_reader().take(4 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
+    image::load_from_memory(&bytes).ok()
+}
+
+fn load_embedded_picture(path: &Path) -> Option<DynamicImage> {
+    let tagged = Probe::open(path).ok()?.read().ok()?;
+    for tag in tagged.tags() {
+        if let Some(pic) = tag
+            .pictures()
+            .iter()
+            .find(|p| p.pic_type() == PictureType::CoverFront)
+            .or_else(|| tag.pictures().first())
+        {
+            if let Ok(img) = image::load_from_memory(pic.data()) {
+                return Some(img);
+            }
+        }
+    }
+    None
+}
+
+fn load_folder_picture(audio_path: &Path) -> Option<DynamicImage> {
+    let dir = audio_path.parent()?;
+    let candidates = [
+        "cover.jpg",
+        "cover.jpeg",
+        "cover.png",
+        "cover.webp",
+        "folder.jpg",
+        "folder.jpeg",
+        "folder.png",
+        "front.jpg",
+        "front.png",
+        "album.jpg",
+        "album.png",
+    ];
+    for name in candidates {
+        let p: PathBuf = dir.join(name);
+        if p.is_file() {
+            if let Ok(img) = image::open(&p) {
+                return Some(img);
+            }
+        }
+    }
+    None
+}
+
+pub struct CoverRenderer {
+    pub texture: Arc<CoverTexture>,
+    pub angle: f32,
+    pub angular_vel: f32,
+    pub transition_t: f32,
+    pub transition_seed: u64,
+    pub frame: AsciiFrame,
+}
+
+impl CoverRenderer {
+    pub fn new() -> Self {
+        Self {
+            texture: Arc::new(CoverTexture::procedural(42)),
+            angle: 0.0,
+            angular_vel: 0.0,
+            transition_t: 1.0,
+            transition_seed: 1,
+            frame: AsciiFrame::default(),
+        }
+    }
+
+    pub fn set_texture(&mut self, tex: Arc<CoverTexture>, animate_particles: bool) {
+        self.transition_seed = tex.track_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5;
+        self.texture = tex;
+        self.transition_t = if animate_particles { 0.0 } else { 1.0 };
+    }
+
+    pub fn accent_rgb(&self) -> (Rgb, Rgb) {
+        (
+            linear_to_rgb(self.texture.accent),
+            linear_to_rgb(self.texture.accent_secondary),
+        )
+    }
+
+    pub fn update(&mut self, dt_secs: f32, is_playing: bool, mode: CoverMode) {
+        let target_vel = if !is_playing {
+            0.0
+        } else {
+            match mode {
+                CoverMode::Disc | CoverMode::Spin3D => 0.95,
+                CoverMode::StaticGlow => 0.0,
+            }
+        };
+        let tau = 0.32f32;
+        let decay = (-dt_secs / tau).exp();
+        self.angular_vel = target_vel + (self.angular_vel - target_vel) * decay;
+        self.angle = (self.angle + self.angular_vel * dt_secs) % TAU;
+
+        if self.transition_t < 1.0 {
+            self.transition_t = (self.transition_t + dt_secs / 0.68).min(1.0);
+        }
+    }
+
+    pub fn render(
+        &mut self,
+        width: usize,
+        height: usize,
+        mode: CoverMode,
+        palette: GlyphPalette,
+        _bass: f32,
+        orbit_bands: Option<&[f32; NUM_BANDS]>,
+    ) {
+        self.frame.resize(width, height);
+        if width < 6 || height < 4 {
+            return;
+        }
+
+        let aspect = 0.5f32;
+        let cx = width as f32 * 0.5;
+        let cy = height as f32 * 0.5;
+        let margin = if orbit_bands.is_some() { 0.64 } else { 0.95 };
+        let scale = ((height as f32 * 0.5).min(width as f32 * 0.5 * aspect) * margin).max(2.0);
+
+        match palette {
+            GlyphPalette::HalfBlock => {
+                self.render_half_block(width, height, cx, cy, scale, aspect, mode);
+            }
+            GlyphPalette::Ascii => {
+                self.render_shape_ascii(width, height, cx, cy, scale, aspect, mode);
+            }
+        }
+
+        // Particle assembly transition on track switch
+        if self.transition_t < 0.999 {
+            self.apply_particle_transition(width, height);
+        }
+
+        // Circular Orbit equalizer rays around the cover
+        if let Some(bands) = orbit_bands {
+            self.overlay_orbit_rays(width, height, cx, cy, scale, aspect, mode, bands);
+        }
+    }
+
+    /// 6-region shape-matching pure ASCII renderer (no background fill, crisp contours & details).
+    #[allow(clippy::too_many_arguments)]
+    fn render_shape_ascii(
+        &mut self,
+        width: usize,
+        height: usize,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        aspect: f32,
+        mode: CoverMode,
+    ) {
+        let step_x = aspect / scale;
+        let step_y = 1.0 / scale;
+
+        // 2x3 sub-cell sample offsets: top-L, top-R, mid-L, mid-R, bot-L, bot-R
+        const SUB_OFFSETS: [(f32, f32); 6] = [
+            (-0.25, 0.33),
+            (0.25, 0.33),
+            (-0.25, 0.00),
+            (0.25, 0.00),
+            (-0.25, -0.33),
+            (0.25, -0.33),
+        ];
+
+        for row in 0..height {
+            for col in 0..width {
+                let bx = (col as f32 + 0.5 - cx) * step_x;
+                let by = (cy - (row as f32 + 0.5)) * step_y;
+
+                let mut sub_luma = [0.0f32; 6];
+                let mut weighted_col = [0.0f32; 3];
+                let mut total_w = 0.0f32;
+                let mut max_sub = 0.0f32;
+                let mut cov_sum = 0.0f32;
+
+                for (k, &(ox, oy)) in SUB_OFFSETS.iter().enumerate() {
+                    let sx = bx + ox * step_x;
+                    let sy = by + oy * step_y;
+                    let (c, cov) = sample_mode(&self.texture, sx, sy, self.angle, mode);
+                    cov_sum += cov;
+                    if cov > 0.01 {
+                        // Perceptual brightness curve so dark hair/eyes & bright highlights both stay distinct
+                        let y = (luma(c).powf(0.54) * cov).clamp(0.0, 1.0);
+                        sub_luma[k] = y;
+                        if y > max_sub {
+                            max_sub = y;
+                        }
+                        // Weight color by brightness so edge glyphs pick the foreground subject color
+                        let cw = (y + 0.12) * cov;
+                        weighted_col[0] += c[0] * cw;
+                        weighted_col[1] += c[1] * cw;
+                        weighted_col[2] += c[2] * cw;
+                        total_w += cw;
+                    }
+                }
+
+                if cov_sum < 0.35 || max_sub < 0.03 {
+                    continue;
+                }
+
+                // Local directional contrast enhancement inside the 2x3 cell
+                let mut shaped = sub_luma;
+                if max_sub > 0.08 {
+                    let inv_max = 1.0 / max_sub;
+                    for v in &mut shaped {
+                        let rel = *v * inv_max;
+                        // Sharpen shape vector while preserving overall cell brightness
+                        *v = (rel.powf(1.55) * max_sub).clamp(0.0, 1.0);
+                    }
+                }
+
+                let ch = match_shape_glyph(&shaped);
+
+                // Boost foreground color slightly because pure ASCII glyphs cover ~45% of cell area
+                let inv_w = 1.0 / total_w.max(1e-5);
+                let fg_lin = [
+                    (weighted_col[0] * inv_w * 1.28).min(1.0),
+                    (weighted_col[1] * inv_w * 1.28).min(1.0),
+                    (weighted_col[2] * inv_w * 1.28).min(1.0),
+                ];
+
+                self.frame.cells[row * width + col] = AsciiCell {
+                    ch,
+                    fg: linear_to_rgb(fg_lin),
+                    bg: None,
+                };
+            }
+        }
+    }
+
+    fn apply_particle_transition(&mut self, width: usize, height: usize) {
+        let trans = self.transition_t;
+        let len = width * height;
+        let src = self.frame.cells.clone();
+        self.frame.cells.fill(AsciiCell::default());
+
+        for row in 0..height {
+            for col in 0..width {
+                let idx = row * width + col;
+                let cell = src[idx];
+                if cell.ch == ' ' {
+                    continue;
+                }
+                let h = cell_hash(col as u32, row as u32, self.transition_seed);
+                let jitter_delay = (h & 0xFF) as f32 / 255.0 * 0.35;
+                let local_t = ((trans - jitter_delay) / (1.0 - jitter_delay)).clamp(0.0, 1.0);
+                let eased = smoothstep(local_t);
+                if eased <= 0.02 {
+                    continue;
+                }
+                let scatter_ang = ((h >> 8) & 0xFFFF) as f32 / 65535.0 * TAU;
+                let scatter_rad =
+                    (0.28 + ((h >> 24) & 0xFF) as f32 / 255.0 * 0.85) * (1.0 - eased);
+                let dc = (col as f32 + scatter_ang.cos() * scatter_rad * (width as f32 * 0.22))
+                    .round() as isize;
+                let dr = (row as f32 + scatter_ang.sin() * scatter_rad * (height as f32 * 0.22))
+                    .round() as isize;
+                if dc >= 0 && dc < width as isize && dr >= 0 && dr < height as isize {
+                    let dst = dr as usize * width + dc as usize;
+                    if dst < len {
+                        let scale = eased;
+                        let fg = Rgb::new(
+                            (cell.fg.r as f32 * scale) as u8,
+                            (cell.fg.g as f32 * scale) as u8,
+                            (cell.fg.b as f32 * scale) as u8,
+                        );
+                        let bg = cell.bg.map(|b| {
+                            Rgb::new(
+                                (b.r as f32 * scale) as u8,
+                                (b.g as f32 * scale) as u8,
+                                (b.b as f32 * scale) as u8,
+                            )
+                        });
+                        self.frame.cells[dst] = AsciiCell {
+                            ch: cell.ch,
+                            fg,
+                            bg,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn overlay_orbit_rays(
+        &mut self,
+        width: usize,
+        height: usize,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        aspect: f32,
+        mode: CoverMode,
+        bands: &[f32; NUM_BANDS],
+    ) {
+        let inner_r = match mode {
+            CoverMode::Disc => 1.08f32,
+            CoverMode::Spin3D | CoverMode::StaticGlow => 1.24f32,
+        };
+        let max_ray = 0.56f32;
+        let c1 = self.texture.accent;
+        let c2 = self.texture.accent_secondary;
+
+        for row in 0..height {
+            for col in 0..width {
+                let x = (col as f32 + 0.5 - cx) * aspect / scale;
+                let y = (cy - (row as f32 + 0.5)) / scale;
+                let r = (x * x + y * y).sqrt();
+                if r < inner_r || r > inner_r + max_ray {
+                    continue;
+                }
+                let idx = row * width + col;
+                if self.frame.cells[idx].ch != ' ' {
+                    continue;
+                }
+
+                let ang = y.atan2(x);
+                let norm_ang = (ang.abs() / PI).clamp(0.0, 0.9999);
+                let band_f = norm_ang * (NUM_BANDS - 1) as f32;
+                let b0 = band_f.floor() as usize;
+                let b1 = (b0 + 1).min(NUM_BANDS - 1);
+                let frac = band_f - b0 as f32;
+                let amp = (bands[b0] * (1.0 - frac) + bands[b1] * frac).clamp(0.0, 1.0);
+
+                let tip = inner_r + 0.04 + amp * (max_ray - 0.04);
+                if r <= tip {
+                    let t = ((r - inner_r) / max_ray).clamp(0.0, 1.0);
+                    let intensity = (0.45 + amp * 0.75) * (1.0 - t * 0.35);
+                    let col_lin = [
+                        ((c1[0] * (1.0 - t) + c2[0] * t) * intensity).min(1.0),
+                        ((c1[1] * (1.0 - t) + c2[1] * t) * intensity).min(1.0),
+                        ((c1[2] * (1.0 - t) + c2[2] * t) * intensity).min(1.0),
+                    ];
+                    let ch = if r > tip - 0.08 && amp > 0.12 {
+                        '▪'
+                    } else if t < 0.25 {
+                        '█'
+                    } else if t < 0.6 {
+                        '▓'
+                    } else {
+                        '▒'
+                    };
+                    self.frame.cells[idx] = AsciiCell {
+                        ch,
+                        fg: linear_to_rgb(col_lin),
+                        bg: None,
+                    };
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_half_block(
+        &mut self,
+        width: usize,
+        height: usize,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        aspect: f32,
+        mode: CoverMode,
+    ) {
+        let step_x = aspect / scale;
+        let step_y = 1.0 / scale;
+        for row in 0..height {
+            for col in 0..width {
+                let x = (col as f32 + 0.5 - cx) * step_x;
+                let y_top = (cy - (row as f32 + 0.25)) * step_y;
+                let y_bot = (cy - (row as f32 + 0.75)) * step_y;
+
+                let (c_top, cov_top) = sample_mode(&self.texture, x, y_top, self.angle, mode);
+                let (c_bot, cov_bot) = sample_mode(&self.texture, x, y_bot, self.angle, mode);
+
+                let idx = row * width + col;
+                if cov_top <= 0.04 && cov_bot <= 0.04 {
+                    continue;
+                }
+                let fg = if cov_top > 0.04 {
+                    linear_to_rgb(c_top)
+                } else {
+                    Rgb::BLACK
+                };
+                let bg = if cov_bot > 0.04 {
+                    Some(linear_to_rgb(c_bot))
+                } else {
+                    None
+                };
+                self.frame.cells[idx] = AsciiCell { ch: '▀', fg, bg };
+            }
+        }
+    }
+}
+
+#[inline]
+fn match_shape_glyph(v: &[f32; 6]) -> char {
+    let mut best_ch = '.';
+    let mut best_dist = f32::INFINITY;
+    for g in SHAPE_GLYPHS {
+        let d0 = v[0] - g.w[0];
+        let d1 = v[1] - g.w[1];
+        let d2 = v[2] - g.w[2];
+        let d3 = v[3] - g.w[3];
+        let d4 = v[4] - g.w[4];
+        let d5 = v[5] - g.w[5];
+        let dist = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5;
+        if dist < best_dist {
+            best_dist = dist;
+            best_ch = g.ch;
+        }
+    }
+    best_ch
+}
+
+#[inline]
+fn sample_mode(tex: &CoverTexture, x: f32, y: f32, angle: f32, mode: CoverMode) -> ([f32; 3], f32) {
+    match mode {
+        CoverMode::Disc => sample_disc(tex, x, y, angle),
+        CoverMode::Spin3D => sample_spin_3d(tex, x, y, angle),
+        CoverMode::StaticGlow => sample_static(tex, x, y),
+    }
+}
+
+fn sample_disc(tex: &CoverTexture, x: f32, y: f32, angle: f32) -> ([f32; 3], f32) {
+    let r2 = x * x + y * y;
+    if r2 > 1.0 {
+        return ([0.0; 3], 0.0);
+    }
+    let r = r2.sqrt();
+    if r < 0.14 {
+        return ([0.0; 3], 0.0);
+    }
+    if r < 0.19 {
+        return ([0.28, 0.30, 0.34], 0.9);
+    }
+    if r > 0.96 {
+        let rim = ((1.0 - r) / 0.04).clamp(0.0, 1.0);
+        return ([0.25 * rim, 0.28 * rim, 0.33 * rim], rim);
+    }
+
+    let ca = (-angle).cos();
+    let sa = (-angle).sin();
+    let rx = x * ca - y * sa;
+    let ry = x * sa + y * ca;
+    let u = rx * 0.5 + 0.5;
+    let v = 0.5 - ry * 0.5;
+
+    let mut col = tex.sample_uv(u, v);
+
+    let groove = 0.92 + 0.08 * (r * 38.0).sin();
+    let light_angle = y.atan2(x) - 0.65;
+    let spec = (light_angle.cos().abs()).powf(8.0) * 0.18 * (1.0 - (r - 0.55).abs());
+    for c in &mut col {
+        *c = (*c * groove + spec).clamp(0.0, 1.0);
+    }
+    (col, 1.0)
+}
+
+fn sample_spin_3d(tex: &CoverTexture, x: f32, y: f32, angle: f32) -> ([f32; 3], f32) {
+    let cam_z = 3.35f32;
+    let half_xy = 0.94f32;
+    let half_z = 0.065f32;
+
+    let mut dx = x;
+    let dy = y;
+    let mut dz = -cam_z;
+    let inv_len = 1.0 / (dx * dx + dy * dy + dz * dz).sqrt();
+    dx *= inv_len;
+    let dy = dy * inv_len;
+    dz *= inv_len;
+
+    let c = (-angle).cos();
+    let s = (-angle).sin();
+    let ox = cam_z * s;
+    let oy = 0.0f32;
+    let oz = cam_z * c;
+
+    let rdx = dx * c + dz * s;
+    let rdy = dy;
+    let rdz = -dx * s + dz * c;
+
+    let (tx0, tx1) = slab(ox, rdx, -half_xy, half_xy);
+    let (ty0, ty1) = slab(oy, rdy, -half_xy, half_xy);
+    let (tz0, tz1) = slab(oz, rdz, -half_z, half_z);
+
+    let t_enter = tx0.max(ty0).max(tz0);
+    let t_exit = tx1.min(ty1).min(tz1);
+    if t_enter > t_exit || t_exit < 0.0 {
+        return ([0.0; 3], 0.0);
+    }
+
+    let t = t_enter.max(0.0);
+    let hx = ox + rdx * t;
+    let hy = oy + rdy * t;
+    let hz = oz + rdz * t;
+
+    let eps = 0.004;
+    if (hz - half_z).abs() < eps {
+        let u = (hx / half_xy) * 0.5 + 0.5;
+        let v = 0.5 - (hy / half_xy) * 0.5;
+        let mut col = tex.sample_uv(u, v);
+        let light = 0.35 + 0.72 * angle.cos().abs();
+        for ch in &mut col {
+            *ch = (*ch * light).min(1.0);
+        }
+        (col, 1.0)
+    } else if (hz + half_z).abs() < eps {
+        let u = 0.5 - (hx / half_xy) * 0.5;
+        let v = 0.5 - (hy / half_xy) * 0.5;
+        let mut col = tex.sample_uv(u, v);
+        let light = 0.28 + 0.58 * angle.cos().abs();
+        for ch in &mut col {
+            *ch = (*ch * light * 0.85).min(1.0);
+        }
+        (col, 1.0)
+    } else {
+        let a = tex.accent;
+        (
+            [
+                (a[0] * 0.85 + 0.25).min(1.0),
+                (a[1] * 0.85 + 0.25).min(1.0),
+                (a[2] * 0.85 + 0.25).min(1.0),
+            ],
+            1.0,
+        )
+    }
+}
+
+fn sample_static(tex: &CoverTexture, x: f32, y: f32) -> ([f32; 3], f32) {
+    if x.abs() > 0.96 || y.abs() > 0.96 {
+        return ([0.0; 3], 0.0);
+    }
+    let u = (x / 0.96) * 0.5 + 0.5;
+    let v = 0.5 - (y / 0.96) * 0.5;
+    (tex.sample_uv(u, v), 1.0)
+}
+
+#[inline]
+fn slab(origin: f32, dir: f32, mn: f32, mx: f32) -> (f32, f32) {
+    if dir.abs() < 1e-6 {
+        if origin >= mn && origin <= mx {
+            (f32::NEG_INFINITY, f32::INFINITY)
+        } else {
+            (f32::INFINITY, f32::NEG_INFINITY)
+        }
+    } else {
+        let inv = 1.0 / dir;
+        let t0 = (mn - origin) * inv;
+        let t1 = (mx - origin) * inv;
+        if t0 < t1 { (t0, t1) } else { (t1, t0) }
+    }
+}
+
+fn sharpen_linear(src: &[[f32; 3]], w: usize, h: usize, amount: f32) -> Vec<[f32; 3]> {
+    let mut out = src.to_vec();
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let c = src[y * w + x];
+            let l = src[y * w + (x - 1)];
+            let r = src[y * w + (x + 1)];
+            let u = src[(y - 1) * w + x];
+            let d = src[(y + 1) * w + x];
+            let mut res = [0.0f32; 3];
+            for ch in 0..3 {
+                let avg = (l[ch] + r[ch] + u[ch] + d[ch]) * 0.25;
+                res[ch] = (c[ch] + (c[ch] - avg) * amount).clamp(0.0, 1.0);
+            }
+            out[y * w + x] = res;
+        }
+    }
+    out
+}
+
+fn extract_accents(colors: &[[f32; 3]], seed: TrackId) -> ([f32; 3], [f32; 3]) {
+    if colors.is_empty() {
+        let h = ((seed % 360) as f32) / 360.0;
+        return (
+            hsv_to_linear(h, 0.75, 0.85),
+            hsv_to_linear((h + 0.35) % 1.0, 0.75, 0.8),
+        );
+    }
+    let mut avg = [0.0f32; 3];
+    for c in colors {
+        avg[0] += c[0];
+        avg[1] += c[1];
+        avg[2] += c[2];
+    }
+    let n = colors.len() as f32;
+    let c1 = boost_saturation([avg[0] / n, avg[1] / n, avg[2] / n], 1.35);
+
+    let mut best = c1;
+    let mut best_d = -1.0f32;
+    let step = (colors.len() / 64).max(1);
+    for c in colors.iter().step_by(step) {
+        let d = (c[0] - c1[0]).powi(2) + (c[1] - c1[1]).powi(2) + (c[2] - c1[2]).powi(2);
+        if d > best_d {
+            best_d = d;
+            best = *c;
+        }
+    }
+    (c1, boost_saturation(best, 1.25))
+}
+
+#[inline]
+fn srgb_to_linear(v: u8) -> f32 {
+    let x = v as f32 / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let x = v.clamp(0.0, 1.0);
+    let s = if x <= 0.0031308 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+#[inline]
+pub fn linear_to_rgb(c: [f32; 3]) -> Rgb {
+    Rgb::new(
+        linear_to_srgb_u8(c[0]),
+        linear_to_srgb_u8(c[1]),
+        linear_to_srgb_u8(c[2]),
+    )
+}
+
+#[inline]
+fn luma(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+#[inline]
+fn boost_saturation(c: [f32; 3], factor: f32) -> [f32; 3] {
+    let y = luma(c);
+    [
+        (y + (c[0] - y) * factor).clamp(0.0, 1.0),
+        (y + (c[1] - y) * factor).clamp(0.0, 1.0),
+        (y + (c[2] - y) * factor).clamp(0.0, 1.0),
+    ]
+}
+
+fn hsv_to_linear(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h6 = (h.fract() + 1.0).fract() * 6.0;
+    let c = v * s;
+    let x = c * (1.0 - ((h6 % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match h6 as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [(r + m).powf(2.2), (g + m).powf(2.2), (b + m).powf(2.2)]
+}
+
+#[inline]
+fn smoothstep(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn cell_hash(x: u32, y: u32, seed: u64) -> u64 {
+    let mut v = seed ^ ((x as u64) << 32) ^ (y as u64);
+    v = v.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    v ^= v >> 31;
+    v = v.wrapping_mul(0x94D0_49BB_1331_11EB);
+    v ^ (v >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_all_modes_and_angles_without_panic() {
+        let mut renderer = CoverRenderer::new();
+        for mode in [CoverMode::Disc, CoverMode::Spin3D, CoverMode::StaticGlow] {
+            for deg in [0.0f32, 45.0, 89.0, 90.0, 91.0, 180.0] {
+                renderer.angle = deg.to_radians();
+                renderer.render(60, 24, mode, GlyphPalette::Ascii, 0.6, None);
+                let non_empty = renderer.frame.cells.iter().filter(|c| c.ch != ' ').count();
+                assert!(
+                    non_empty > 10,
+                    "Expected visible glyphs for {mode:?} at {deg} deg, got {non_empty}"
+                );
+            }
+        }
+    }
+}
