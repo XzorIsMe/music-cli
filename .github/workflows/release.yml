@@ -52,12 +52,11 @@ jobs:
           chown -R builder:builder .
           mkdir -p build-pkg release-assets
           chown -R builder:builder build-pkg release-assets
-          su - builder -c "
-            cd '$GITHUB_WORKSPACE/build-pkg'
-            cat << 'EOF' > PKGBUILD
+          PKG_VER="${GITHUB_REF_NAME#v}"
+          [[ "$PKG_VER" == "$GITHUB_REF_NAME" ]] && PKG_VER="0.1.0"
+          cat << EOF > "$GITHUB_WORKSPACE/build-pkg/PKGBUILD"
           pkgname=music-cli
-          pkgver=${GITHUB_REF_NAME#v}
-          [[ "$pkgver" == "$GITHUB_REF_NAME" ]] && pkgver=0.1.0
+          pkgver=${PKG_VER}
           pkgrel=1
           pkgdesc='Terminal music player'
           arch=('x86_64')
@@ -65,21 +64,21 @@ jobs:
           depends=('alsa-lib')
           makedepends=('rust' 'pkgconf')
           options=('!lto')
-          source=("music-cli::git+file://$GITHUB_WORKSPACE")
+          source=("music-cli::git+file://${GITHUB_WORKSPACE}")
           sha256sums=('SKIP')
 
           build() {
-            cd \"\$srcdir/music-cli\"
+            cd "\$srcdir/music-cli"
             cargo build --release --locked
           }
 
           package() {
-            cd \"\$srcdir/music-cli\"
-            install -Dm755 target/release/term-player \"\$pkgdir/usr/bin/music\"
+            cd "\$srcdir/music-cli"
+            install -Dm755 target/release/term-player "\$pkgdir/usr/bin/music"
           }
           EOF
-            makepkg --noconfirm
-          "
+          chown builder:builder "$GITHUB_WORKSPACE/build-pkg/PKGBUILD"
+          su - builder -c "cd '$GITHUB_WORKSPACE/build-pkg' && makepkg --noconfirm"
           cp build-pkg/*.pkg.tar.zst release-assets/
       - uses: actions/upload-artifact@v4
         with:
