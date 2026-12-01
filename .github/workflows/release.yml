@@ -52,8 +52,8 @@ jobs:
           chown -R builder:builder .
           mkdir -p build-pkg release-assets
           chown -R builder:builder build-pkg release-assets
-          PKG_VER="${GITHUB_REF_NAME#v}"
-          [[ "$PKG_VER" == "$GITHUB_REF_NAME" ]] && PKG_VER="0.1.0"
+          PKG_VER=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
+          PKG_VER="${PKG_VER//-/_}"
           cat << EOF > "$GITHUB_WORKSPACE/build-pkg/PKGBUILD"
           pkgname=music-cli
           pkgver=${PKG_VER}
@@ -64,16 +64,16 @@ jobs:
           depends=('alsa-lib')
           makedepends=('rust' 'pkgconf')
           options=('!lto')
-          source=("music-cli::git+file://${GITHUB_WORKSPACE}")
-          sha256sums=('SKIP')
+          source=()
+          sha256sums=()
 
           build() {
-            cd "\$srcdir/music-cli"
+            cd "${GITHUB_WORKSPACE}"
             cargo build --release --locked
           }
 
           package() {
-            cd "\$srcdir/music-cli"
+            cd "${GITHUB_WORKSPACE}"
             install -Dm755 target/release/term-player "\$pkgdir/usr/bin/music"
           }
           EOF
