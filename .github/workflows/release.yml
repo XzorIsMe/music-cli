@@ -2,7 +2,7 @@ name: Build & Release
 
 on:
   push:
-    branches: [main]
+    branches: [main, alpha]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:

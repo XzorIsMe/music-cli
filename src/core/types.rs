@@ -32,6 +32,24 @@ pub struct YtTrackItem {
     pub thumbnail: Option<String>,
 }
 
+/// One page of a SoundCloud set / profile / likes collection.
+///
+/// `entries` can be incomplete: yt-dlp's flat playlist output for SoundCloud
+/// sets only contains ids and permalinks, so title/artist/duration are filled
+/// later one-by-one as the user moves through the list.
+#[derive(Debug, Clone)]
+pub struct ScPlaylistPage {
+    pub url: String,
+    pub title: Option<String>,
+    pub uploader: Option<String>,
+    pub total: Option<usize>,
+    pub offset: usize,
+    /// Позиция следующей страницы (учитывает и недоступные записи).
+    pub next_offset: usize,
+    pub entries: Vec<YtTrackItem>,
+    pub has_more: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RadioStation {
     pub uuid: String,

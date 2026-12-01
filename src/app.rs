@@ -8,13 +8,19 @@ use crate::core::audio::shared::list_output_devices;
 use crate::core::fft::AudioAnalyzer;
 use crate::core::library::{LibraryEvent, sort_tracks, spawn_library_scan};
 use crate::core::lyrics::{LyricsLoaded, LyricsRequest, LyricsState, spawn_lyrics_worker};
+use crate::core::stream::download::{
+    DownloadEvent, DownloadRequest, playlist_folder_name, spawn_download_worker,
+};
+use crate::core::stream::soundcloud::{
+    SC_PLAYLIST_PAGE, ScMenuEvent, ScMenuRequest, is_playlist_url, spawn_sc_menu_worker,
+};
 use crate::core::stream::youtube::{
     StreamRequest, StreamResult, find_yt_dlp, spawn_stream_worker,
 };
 use crate::core::types::{
     AudioCommand, AudioEvent, OutputMode, Playable, PlaybackSnapshot, RadioStation, RepeatMode,
-    RequestId, SortDir, SortField, SourceTab, TrackId, TrackMeta, TrackSource, TransportState,
-    ViewMode, YtTrackItem,
+    RequestId, ScPlaylistPage, SortDir, SortField, SourceTab, TrackId, TrackMeta, TrackSource,
+    TransportState, ViewMode, YtTrackItem,
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
 use rand::seq::SliceRandom;
@@ -35,6 +41,27 @@ pub enum LocalRow {
         count: usize,
     },
     Track(TrackId),
+}
+
+/// Открытый плейлист / профиль SoundCloud.
+#[derive(Debug, Clone)]
+pub struct ScPlaylistState {
+    pub url: String,
+    pub title: String,
+    pub uploader: Option<String>,
+    pub total: Option<usize>,
+    pub entries: Vec<YtTrackItem>,
+    pub next_offset: usize,
+    pub has_more: bool,
+    pub loading: bool,
+}
+
+/// Прогресс скачивания полного плейлиста (в отдельном потоке).
+#[derive(Debug, Clone)]
+pub struct ScPlaylistDownloadState {
+    pub title: String,
+    pub done: usize,
+    pub total: Option<usize>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -122,6 +149,17 @@ pub struct App {
     pub sc_selected: usize,
     pub sc_scroll: usize,
     pub sc_busy: bool,
+    pub sc_playlist: Option<ScPlaylistState>,
+    pub sc_detail_requests: HashSet<String>,
+    pub sc_detail_done: HashSet<String>,
+    /// Когда курсор последний раз двигался — чтобы не ставить в очередь
+    /// пачку yt-dlp запросов при быстрой прокрутке.
+    pub sc_detail_wait_since: Instant,
+    pub sc_menu_req_tx: Sender<ScMenuRequest>,
+    pub sc_menu_res_rx: Receiver<ScMenuEvent>,
+    pub download_req_tx: Sender<DownloadRequest>,
+    pub download_res_rx: Receiver<DownloadEvent>,
+    pub sc_playlist_download: Option<ScPlaylistDownloadState>,
 
     pub radio_stations: Vec<RadioStation>,
     pub radio_selected: usize,
@@ -157,6 +195,8 @@ impl App {
         let (art_req_tx, art_res_rx) = spawn_art_worker();
         let (lyrics_req_tx, lyrics_res_rx) = spawn_lyrics_worker();
         let (stream_req_tx, stream_res_rx) = spawn_stream_worker();
+        let (sc_menu_req_tx, sc_menu_res_rx) = spawn_sc_menu_worker();
+        let (download_req_tx, download_res_rx) = spawn_download_worker();
         let yt_dlp_available = find_yt_dlp().is_some();
         let ffmpeg_available = crate::core::stream::ffmpeg::find_ffmpeg().is_some();
         let audio_devices = list_output_devices();
@@ -223,6 +263,15 @@ impl App {
             sc_selected: 0,
             sc_scroll: 0,
             sc_busy: false,
+            sc_playlist: None,
+            sc_detail_requests: HashSet::new(),
+            sc_detail_done: HashSet::new(),
+            sc_detail_wait_since: Instant::now(),
+            sc_menu_req_tx,
+            sc_menu_res_rx,
+            download_req_tx,
+            download_res_rx,
+            sc_playlist_download: None,
             radio_stations: Vec::new(),
             radio_selected: 0,
             radio_scroll: 0,
@@ -340,8 +389,11 @@ impl App {
                 StreamResult::ScSearchDone(items) => {
                     self.sc_busy = false;
                     self.sc_items = items;
-                    self.sc_selected = 0;
-                    self.sc_scroll = 0;
+                    // Не сбрасываем позицию, если поиск завершился, пока открыт плейлист.
+                    if self.sc_playlist.is_none() {
+                        self.sc_selected = 0;
+                        self.sc_scroll = 0;
+                    }
                 }
                 StreamResult::ScResolved {
                     item,
@@ -349,6 +401,7 @@ impl App {
                     duration_ms,
                 } => {
                     self.sc_busy = false;
+                    self.update_sc_item(&item.webpage_url, item.clone());
                     self.open_stream_track("sc", "SoundCloud", "SC", item, source, duration_ms);
                 }
                 StreamResult::YtDownloadDone { title, path } => {
@@ -386,6 +439,76 @@ impl App {
                     self.sc_busy = false;
                     self.radio_busy = false;
                     self.set_status(msg);
+                }
+            }
+        }
+
+        // Drain SoundCloud menu worker (playlist pages + per-track metadata).
+        while let Ok(ev) = self.sc_menu_res_rx.try_recv() {
+            match ev {
+                ScMenuEvent::PlaylistLoaded(page) => {
+                    self.apply_sc_playlist_page(page);
+                }
+                ScMenuEvent::PlaylistError { url, message } => {
+                    self.handle_sc_playlist_error(&url, message);
+                }
+                ScMenuEvent::Details { url, item } => {
+                    self.sc_detail_requests.remove(&url);
+                    self.sc_detail_done.insert(url.clone());
+                    if let Some(item) = item {
+                        self.update_sc_item(&url, item);
+                    }
+                }
+            }
+        }
+
+        // Drain long-running playlist downloads (separate from stream-worker).
+        while let Ok(ev) = self.download_res_rx.try_recv() {
+            match ev {
+                DownloadEvent::ScPlaylistProgress {
+                    title,
+                    done,
+                    total,
+                    current,
+                } => {
+                    if let Some(st) = &mut self.sc_playlist_download {
+                        st.done = done;
+                        if total.is_some() {
+                            st.total = total;
+                        }
+                    }
+                    let total_part = total.map(|t| format!("/{t}")).unwrap_or_default();
+                    let cur = if current.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {current}")
+                    };
+                    self.set_status(format!("Скачиваю «{title}»: {done}{total_part}{cur}"));
+                }
+                DownloadEvent::ScPlaylistDone {
+                    title,
+                    path,
+                    downloaded,
+                    present,
+                    success,
+                } => {
+                    self.sc_playlist_download = None;
+                    let tail = format!(
+                        "{downloaded} новых, {present} в папке → {}",
+                        path.display()
+                    );
+                    if success {
+                        self.set_status(format!("Плейлист «{title}» скачан: {tail}"));
+                    } else {
+                        self.set_status(format!(
+                            "Плейлист «{title}» скачан частично: {tail}"
+                        ));
+                    }
+                    self.rescan_library();
+                }
+                DownloadEvent::Error { title, message } => {
+                    self.sc_playlist_download = None;
+                    self.set_status(format!("{title}: {message}"));
                 }
             }
         }
@@ -465,6 +588,14 @@ impl App {
 
         if library_dirty {
             self.rebuild_library_view();
+        }
+
+        // SoundCloud playlist: ленивая догрузка страниц и метаданных выбранного трека.
+        if self.active_tab == SourceTab::SoundCloud {
+            self.maybe_load_more_sc();
+            if self.sc_detail_wait_since.elapsed().as_millis() >= 350 {
+                self.ensure_sc_details();
+            }
         }
     }
 
@@ -569,6 +700,303 @@ impl App {
         } else {
             self.selected_idx = 0;
         }
+    }
+
+    /// Число строк в SoundCloud-вкладке: при открытом плейлисте первая строка — «назад».
+    pub fn sc_display_len(&self) -> usize {
+        match &self.sc_playlist {
+            Some(pl) => pl.entries.len() + 1,
+            None => self.sc_items.len(),
+        }
+    }
+
+    pub fn is_sc_track_playing(&self, item: &YtTrackItem) -> bool {
+        self.snapshot.track_id == Some(hash_str(&format!("sc:{}", item.webpage_url)))
+    }
+
+    fn sc_selected_item(&self) -> Option<&YtTrackItem> {
+        match &self.sc_playlist {
+            Some(pl) => {
+                if self.sc_selected == 0 {
+                    None
+                } else {
+                    pl.entries.get(self.sc_selected - 1)
+                }
+            }
+            None => self.sc_items.get(self.sc_selected),
+        }
+    }
+
+    pub fn open_sc_playlist(&mut self, url: String) {
+        self.sc_playlist = Some(ScPlaylistState {
+            url: url.clone(),
+            title: "загрузка плейлиста...".to_string(),
+            uploader: None,
+            total: None,
+            entries: Vec::new(),
+            next_offset: 0,
+            has_more: true,
+            loading: true,
+        });
+        self.sc_selected = 0;
+        self.sc_scroll = 0;
+        self.sc_detail_requests.clear();
+        self.sc_detail_done.clear();
+        self.sc_detail_wait_since = Instant::now();
+        self.set_status("Загружаю плейлист SoundCloud...");
+        let _ = self.sc_menu_req_tx.try_send(ScMenuRequest::Playlist {
+            url,
+            offset: 0,
+            limit: SC_PLAYLIST_PAGE,
+        });
+    }
+
+    pub fn exit_sc_playlist(&mut self) {
+        if self.sc_playlist.take().is_some() {
+            self.sc_selected = 0;
+            self.sc_scroll = 0;
+            self.sc_detail_requests.clear();
+            self.sc_detail_done.clear();
+        }
+    }
+
+    /// Догружает следующую страницу, когда курсор приблизился к концу списка.
+    pub fn maybe_load_more_sc(&mut self) {
+        let Some(pl) = self.sc_playlist.as_ref() else {
+            return;
+        };
+        if !pl.has_more || pl.loading {
+            return;
+        }
+        let display_len = pl.entries.len() + 1;
+        if display_len > 1 && self.sc_selected + 6 < display_len {
+            return;
+        }
+        let url = pl.url.clone();
+        let offset = pl.next_offset;
+        if let Some(pl) = self.sc_playlist.as_mut() {
+            pl.loading = true;
+        }
+        let _ = self.sc_menu_req_tx.try_send(ScMenuRequest::Playlist {
+            url,
+            offset,
+            limit: SC_PLAYLIST_PAGE,
+        });
+    }
+
+    /// Плоские записи сетов приходят почти без метаданных. Подтягиваем их
+    /// по одной для выбранной строки — меню не ждёт весь плейлист целиком.
+    pub fn ensure_sc_details(&mut self) {
+        if self.sc_playlist.is_none() || self.sc_selected == 0 {
+            return;
+        }
+        let Some(item) = self.sc_selected_item().cloned() else {
+            return;
+        };
+        if is_playlist_url(&item.webpage_url) {
+            return;
+        }
+        let needs_details = item.duration_ms.is_none()
+            || item.thumbnail.is_none()
+            || item.artist == "SoundCloud"
+            || item.title == "Без названия";
+        if !needs_details {
+            return;
+        }
+        if self.sc_detail_requests.contains(&item.webpage_url)
+            || self.sc_detail_done.contains(&item.webpage_url)
+        {
+            return;
+        }
+        self.sc_detail_requests.insert(item.webpage_url.clone());
+        let _ = self.sc_menu_req_tx.try_send(ScMenuRequest::Details { item });
+    }
+
+    fn apply_sc_playlist_page(&mut self, page: ScPlaylistPage) {
+        let (status, is_initial, loaded) = {
+            let Some(pl) = self.sc_playlist.as_mut() else {
+                return;
+            };
+            if pl.url != page.url {
+                return;
+            }
+            if page.offset == 0 {
+                pl.entries.clear();
+            }
+            pl.loading = false;
+            if let Some(title) = page.title.filter(|t| !t.trim().is_empty()) {
+                pl.title = title;
+            }
+            if page.uploader.is_some() {
+                pl.uploader = page.uploader;
+            }
+            if page.total.is_some() {
+                pl.total = page.total;
+            }
+            // next_offset двигается даже на странице с недоступными треками,
+            // поэтому доверяем has_more от yt-dlp и не теряем хвост коллекции.
+            pl.next_offset = page.next_offset;
+            pl.has_more = page.has_more;
+            for item in page.entries {
+                if !pl
+                    .entries
+                    .iter()
+                    .any(|e| e.id == item.id || e.webpage_url == item.webpage_url)
+                {
+                    pl.entries.push(item);
+                }
+            }
+            let loaded = pl.entries.len();
+            let total = pl.total;
+            let title = pl.title.clone();
+            let total_part = total
+                .map(|t| format!("/{t}"))
+                .unwrap_or_default();
+            let msg = if page.offset == 0 {
+                format!("Плейлист «{title}»: {loaded}{total_part} треков")
+            } else {
+                format!("Догружено: {loaded}{total_part} треков")
+            };
+            (msg, page.offset == 0, loaded)
+        };
+        if is_initial && loaded > 0 && self.sc_selected == 0 {
+            self.sc_selected = 1;
+            self.sc_detail_wait_since = Instant::now();
+        }
+        self.set_status(status);
+    }
+
+    fn handle_sc_playlist_error(&mut self, url: &str, message: String) {
+        let (matches, empty) = match self.sc_playlist.as_mut() {
+            Some(pl) if pl.url == url => {
+                pl.loading = false;
+                pl.has_more = false;
+                (true, pl.entries.is_empty())
+            }
+            _ => (false, false),
+        };
+        if !matches {
+            return;
+        }
+        if empty
+            && let Some(pl) = &mut self.sc_playlist
+        {
+            pl.title = "ошибка загрузки плейлиста".to_string();
+        }
+        self.set_status(message);
+    }
+
+    fn update_sc_item(&mut self, url: &str, item: YtTrackItem) {
+        let item_id = item.id.clone();
+        if let Some(pl) = &mut self.sc_playlist
+            && let Some(entry) = pl
+                .entries
+                .iter_mut()
+                .find(|e| e.webpage_url == url || e.id == item_id)
+        {
+            let keep_url = entry.webpage_url.clone();
+            let keep_id = entry.id.clone();
+            *entry = item.clone();
+            entry.webpage_url = keep_url;
+            entry.id = keep_id;
+        }
+        if let Some(entry) = self
+            .sc_items
+            .iter_mut()
+            .find(|e| e.webpage_url == url || e.id == item_id)
+        {
+            let keep_url = entry.webpage_url.clone();
+            let keep_id = entry.id.clone();
+            *entry = item.clone();
+            entry.webpage_url = keep_url;
+            entry.id = keep_id;
+        }
+
+        let tid = hash_str(&format!("sc:{url}"));
+        if let Some(meta) = &mut self.stream_now_playing
+            && meta.id == tid
+        {
+            meta.title = item.title.clone();
+            meta.artist = item.artist.clone();
+            meta.duration_ms = item.duration_ms;
+        }
+    }
+
+    /// Скачивает весь открытый плейлист в подпапку папки библиотеки.
+    pub fn download_sc_playlist(&mut self) {
+        if self.sc_playlist_download.is_some() {
+            self.set_status("Скачивание уже идёт — дождись завершения");
+            return;
+        }
+        let Some((url, title, total)) = self.sc_playlist.as_ref().map(|pl| {
+            let total = pl
+                .total
+                .or_else(|| if pl.has_more { None } else { Some(pl.entries.len()) });
+            (pl.url.clone(), pl.title.clone(), total)
+        }) else {
+            self.set_status(
+                "Открой плейлист SoundCloud: вставь ссылку на сет/профиль и нажми enter",
+            );
+            return;
+        };
+        let Some(pl) = self.sc_playlist.as_ref() else {
+            return;
+        };
+        if pl.entries.is_empty() {
+            self.set_status("В плейлисте пока нет треков");
+            return;
+        }
+        if pl.entries
+            .iter()
+            .all(|e| is_playlist_url(&e.webpage_url))
+        {
+            self.set_status("Это список плейлистов — открой конкретный сет");
+            return;
+        }
+
+        let dest = self
+            .roots
+            .first()
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("."));
+        let path = dest.join(playlist_folder_name(&title));
+        self.sc_playlist_download = Some(ScPlaylistDownloadState {
+            title: title.clone(),
+            done: 0,
+            total,
+        });
+        self.set_status(format!(
+            "Скачиваю плейлист «{title}» → {}",
+            path.display()
+        ));
+        let _ = self.download_req_tx.try_send(DownloadRequest::ScPlaylist {
+            url,
+            title,
+            dest_dir: dest,
+            total,
+        });
+    }
+
+    /// `D`: если открыт SC-плейлист — скачать его целиком, иначе скачать трек.
+    pub fn download_current_context(&mut self) {
+        if self.active_tab == SourceTab::SoundCloud && self.sc_playlist.is_some() {
+            self.download_sc_playlist();
+        } else {
+            self.download_selected_yt();
+        }
+    }
+
+    /// Пересканировать библиотеку после скачивания в её папку.
+    pub fn rescan_library(&mut self) {
+        if self.roots.is_empty() {
+            return;
+        }
+        self.scan_cancel.store(true, Ordering::Relaxed);
+        self.scan_cancel = Arc::new(AtomicBool::new(false));
+        let (lib_tx, lib_rx) = bounded::<LibraryEvent>(128);
+        self.library_rx = lib_rx;
+        self.scanning = true;
+        spawn_library_scan(self.roots.clone(), lib_tx, self.scan_cancel.clone());
     }
 
     pub fn play_selected(&mut self) {
@@ -1016,8 +1444,17 @@ impl App {
             SourceTab::SoundCloud => {
                 let q = self.search_query.trim().to_string();
                 if !q.is_empty() {
-                    self.sc_busy = true;
-                    let _ = self.stream_req_tx.try_send(StreamRequest::ScSearch { query: q });
+                    if is_playlist_url(&q) {
+                        // Сет / профиль / лайки открываем как отдельный плейлист
+                        // с постраничной догрузкой, а не как плоский список поиска.
+                        self.open_sc_playlist(q);
+                    } else {
+                        self.sc_busy = true;
+                        self.exit_sc_playlist();
+                        let _ = self
+                            .stream_req_tx
+                            .try_send(StreamRequest::ScSearch { query: q });
+                    }
                 }
             }
             SourceTab::Radio => {
@@ -1043,7 +1480,27 @@ impl App {
                 }
             }
             SourceTab::SoundCloud => {
-                if let Some(item) = self.sc_items.get(self.sc_selected).cloned() {
+                if self.sc_playlist.is_some() {
+                    if self.sc_selected == 0 {
+                        self.exit_sc_playlist();
+                    } else if let Some(item) = self.sc_selected_item().cloned() {
+                        if is_playlist_url(&item.webpage_url) {
+                            // Вложенный сет в списке /artist/sets.
+                            self.open_sc_playlist(item.webpage_url);
+                        } else {
+                            self.sc_busy = true;
+                            let label = if item.title == "Без названия" {
+                                item.webpage_url.clone()
+                            } else {
+                                item.title.clone()
+                            };
+                            self.set_status(format!("Загрузка потока: {label}..."));
+                            let _ = self
+                                .stream_req_tx
+                                .try_send(StreamRequest::ScResolveAndPlay { item });
+                        }
+                    }
+                } else if let Some(item) = self.sc_items.get(self.sc_selected).cloned() {
                     self.sc_busy = true;
                     self.set_status(format!("Загрузка потока: {}...", item.title));
                     let _ = self
@@ -1110,10 +1567,22 @@ impl App {
                     .try_send(StreamRequest::YtDownload { item, dest_dir: dest });
             }
             SourceTab::SoundCloud => {
-                let Some(item) = self.sc_items.get(self.sc_selected).cloned() else {
+                if self.sc_playlist.is_some() && self.sc_selected == 0 {
+                    return;
+                }
+                let Some(item) = self.sc_selected_item().cloned() else {
                     return;
                 };
-                self.set_status(format!("Скачиваю «{}» в {}...", item.title, dest.display()));
+                if is_playlist_url(&item.webpage_url) {
+                    self.set_status("Это плейлист — нажми D, чтобы скачать его целиком");
+                    return;
+                }
+                let label = if item.title == "Без названия" {
+                    item.webpage_url.clone()
+                } else {
+                    item.title.clone()
+                };
+                self.set_status(format!("Скачиваю «{label}» в {}...", dest.display()));
                 let _ = self
                     .stream_req_tx
                     .try_send(StreamRequest::ScDownload { item, dest_dir: dest });
@@ -1213,10 +1682,13 @@ impl App {
                 }
             }
             SourceTab::SoundCloud => {
-                if !self.sc_items.is_empty() {
-                    let max_i = self.sc_items.len() - 1;
+                let len = self.sc_display_len();
+                if len > 0 {
+                    let max_i = len - 1;
                     self.sc_selected =
                         (self.sc_selected as isize + delta).clamp(0, max_i as isize) as usize;
+                    self.sc_detail_wait_since = Instant::now();
+                    self.maybe_load_more_sc();
                 }
             }
             SourceTab::Radio => {
@@ -1244,10 +1716,24 @@ impl App {
             }
             SourceTab::SoundCloud => {
                 let idx = self.sc_scroll + row;
-                if idx < self.sc_items.len() {
-                    self.sc_selected = idx;
-                    self.play_current_tab_selection();
+                if idx >= self.sc_display_len() {
+                    return;
                 }
+                self.sc_selected = idx;
+                self.sc_detail_wait_since = Instant::now();
+                if self.sc_playlist.is_some() {
+                    if idx == 0 {
+                        self.exit_sc_playlist();
+                        return;
+                    }
+                    if let Some(item) = self.sc_selected_item().cloned()
+                        && is_playlist_url(&item.webpage_url)
+                    {
+                        self.open_sc_playlist(item.webpage_url);
+                        return;
+                    }
+                }
+                self.play_current_tab_selection();
             }
             SourceTab::Radio => {
                 let idx = self.radio_scroll + row;

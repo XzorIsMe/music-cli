@@ -30,7 +30,13 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     match app.active_tab {
         SourceTab::Local => draw_local_list(frame, app, chunks[3]),
         SourceTab::YouTube => draw_stream_list(frame, app, chunks[3], false),
-        SourceTab::SoundCloud => draw_stream_list(frame, app, chunks[3], true),
+        SourceTab::SoundCloud => {
+            if app.sc_playlist.is_some() {
+                draw_sc_playlist(frame, app, chunks[3]);
+            } else {
+                draw_stream_list(frame, app, chunks[3], true);
+            }
+        }
         SourceTab::Radio => draw_radio_list(frame, app, chunks[3]),
     }
 }
@@ -54,6 +60,14 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, area: Rect) {
         SourceTab::SoundCloud => {
             if app.sc_busy {
                 "поиск...".to_string()
+            } else if let Some(pl) = &app.sc_playlist {
+                if pl.loading && pl.entries.is_empty() {
+                    "плейлист...".to_string()
+                } else if let Some(total) = pl.total {
+                    format!("{}/{}", pl.entries.len(), total)
+                } else {
+                    format!("{}", pl.entries.len())
+                }
             } else {
                 format!("{}", app.sc_items.len())
             }
@@ -128,6 +142,18 @@ fn draw_search_and_sort(frame: &mut Frame, app: &mut App, area: Rect) {
         SourceTab::SoundCloud => {
             if !app.yt_dlp_available {
                 "i: скачать yt-dlp".to_string()
+            } else if let Some(dl) = &app.sc_playlist_download {
+                let total = dl
+                    .total
+                    .map(|t| format!("/{t}"))
+                    .unwrap_or_default();
+                format!("↓ «{}»: {}{total}", dl.title, dl.done)
+            } else if app.sc_playlist.is_some() {
+                if !app.ffmpeg_available {
+                    "enter: играть · D: плейлист · esc: назад · i: ffmpeg".to_string()
+                } else {
+                    "enter: играть · D: скачать плейлист · esc: назад".to_string()
+                }
             } else if !app.ffmpeg_available {
                 "enter: играть · d: скачать · i: ffmpeg (для HLS)".to_string()
             } else {
@@ -431,6 +457,167 @@ fn draw_stream_list(frame: &mut Frame, app: &mut App, area: Rect, soundcloud: bo
             } else {
                 Style::default().fg(Color::Rgb(90, 98, 114))
             };
+            ListItem::new(Line::from(vec![
+                Span::styled(prefix, row_style),
+                Span::styled(truncated, row_style),
+                Span::styled(" ".repeat(pad), row_style),
+                Span::styled(right, right_style),
+            ]))
+        })
+        .collect();
+
+    let mut state = ListState::default();
+    frame.render_stateful_widget(List::new(items), area, &mut state);
+}
+
+fn draw_sc_playlist(frame: &mut Frame, app: &mut App, area: Rect) {
+    app.hitboxes.track_list = area;
+
+    if !app.yt_dlp_available {
+        let lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "yt-dlp не найден на этом ПК.",
+                Style::default().fg(Color::Yellow),
+            )),
+            Line::from(Span::styled(
+                "Нажми I — плеер сам скачает официальный yt-dlp с GitHub.",
+                Style::default().fg(Color::Rgb(150, 160, 178)),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+
+    let Some(pl) = &app.sc_playlist else {
+        return;
+    };
+
+    if pl.entries.is_empty() {
+        let msg = if pl.loading {
+            "загружаю плейлист soundcloud..."
+        } else {
+            "плейлист пуст · esc — назад к результатам"
+        };
+        let lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                format!("  {}", pl.title),
+                Style::default()
+                    .fg(Color::Rgb(140, 185, 225))
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(msg, Style::default().fg(Color::Rgb(110, 118, 134)))),
+        ];
+        frame.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+
+    let visible_h = area.height as usize;
+    if visible_h > 0 {
+        if app.sc_selected < app.sc_scroll {
+            app.sc_scroll = app.sc_selected;
+        } else if app.sc_selected >= app.sc_scroll + visible_h {
+            app.sc_scroll = app.sc_selected + 1 - visible_h;
+        }
+    }
+    let scroll = app.sc_scroll;
+    let display_len = pl.entries.len() + 1;
+    let total_w = area.width as usize;
+
+    let items: Vec<ListItem> = (scroll..display_len.min(scroll + visible_h.max(1)))
+        .map(|abs| {
+            let is_sel = abs == app.sc_selected;
+            if abs == 0 {
+                // Строка «назад»: счётчик загруженного / всего + прогресс скачивания.
+                let right = if let Some(dl) = &app.sc_playlist_download {
+                    let total = dl
+                        .total
+                        .map(|t| format!("/{t}"))
+                        .unwrap_or_default();
+                    format!("  ↓ {}{total}", dl.done)
+                } else if let Some(total) = pl.total {
+                    format!("  {}/{total} тр.", pl.entries.len())
+                } else {
+                    format!("  {} тр.", pl.entries.len())
+                };
+                let left_budget = total_w.saturating_sub(right.width() + 2);
+                let label = format!("← ..   ♫ {}", pl.title);
+                let truncated = truncate_width(&label, left_budget);
+                let pad = left_budget.saturating_sub(truncated.width());
+                let row_style = if is_sel {
+                    Style::default()
+                        .bg(Color::Rgb(28, 34, 46))
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .fg(Color::Rgb(140, 185, 225))
+                        .add_modifier(Modifier::BOLD)
+                };
+                let right_style = if is_sel {
+                    Style::default()
+                        .bg(Color::Rgb(28, 34, 46))
+                        .fg(Color::Rgb(135, 150, 175))
+                } else {
+                    Style::default().fg(Color::Rgb(95, 105, 122))
+                };
+                return ListItem::new(Line::from(vec![
+                    Span::styled(truncated, row_style),
+                    Span::styled(" ".repeat(pad), row_style),
+                    Span::styled(right, right_style),
+                ]));
+            }
+
+            let it = &pl.entries[abs - 1];
+            let is_playing = app.is_sc_track_playing(it);
+            let is_nested = crate::core::stream::soundcloud::is_playlist_url(&it.webpage_url);
+            let prefix = if is_playing {
+                "▶ "
+            } else if is_sel {
+                "> "
+            } else {
+                "  "
+            };
+            let right = if is_nested {
+                "  плейлист".to_string()
+            } else if let Some(d) = it.duration_ms {
+                format!("  SC  {}", format_time_ms(d))
+            } else {
+                "  SC  …".to_string()
+            };
+            let left_budget = total_w.saturating_sub(right.width() + 2);
+            let label = if it.title == "Без названия" {
+                format!("{} · загрузка метаданных…", it.artist)
+            } else {
+                format!("{} — {}", it.artist, it.title)
+            };
+            let truncated = truncate_width(&label, left_budget);
+            let pad = left_budget.saturating_sub(truncated.width());
+
+            let row_style = if is_sel {
+                Style::default()
+                    .bg(Color::Rgb(28, 34, 46))
+                    .fg(if is_playing { Color::Cyan } else { Color::White })
+                    .add_modifier(Modifier::BOLD)
+            } else if is_playing {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else if is_nested {
+                Style::default().fg(Color::Rgb(140, 185, 225))
+            } else {
+                Style::default().fg(Color::Rgb(190, 198, 212))
+            };
+            let right_style = if is_sel {
+                Style::default()
+                    .bg(Color::Rgb(28, 34, 46))
+                    .fg(Color::Rgb(130, 145, 170))
+            } else {
+                Style::default().fg(Color::Rgb(90, 98, 114))
+            };
+
             ListItem::new(Line::from(vec![
                 Span::styled(prefix, row_style),
                 Span::styled(truncated, row_style),

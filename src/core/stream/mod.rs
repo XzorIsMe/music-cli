@@ -1,3 +1,4 @@
+pub mod download;
 pub mod ffmpeg;
 pub mod http_source;
 pub mod icy;

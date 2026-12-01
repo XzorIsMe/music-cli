@@ -146,6 +146,8 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Esc => {
             if app.view_mode == ViewMode::Zen {
                 app.view_mode = ViewMode::Split;
+            } else if app.active_tab == SourceTab::SoundCloud && app.sc_playlist.is_some() {
+                app.exit_sc_playlist();
             } else if !app.search_query.is_empty() {
                 app.search_query.clear();
                 if app.active_tab == SourceTab::Local {
@@ -168,8 +170,12 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             }
         }
         KeyCode::Backspace => {
-            if app.view_mode == ViewMode::Split && app.active_tab == SourceTab::Local {
-                app.exit_playlist();
+            if app.view_mode == ViewMode::Split {
+                match app.active_tab {
+                    SourceTab::Local => app.exit_playlist(),
+                    SourceTab::SoundCloud => app.exit_sc_playlist(),
+                    _ => {}
+                }
             }
         }
         KeyCode::Down | KeyCode::Char('j') => {
@@ -191,7 +197,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Home => match app.active_tab {
             SourceTab::Local => app.selected_idx = 0,
             SourceTab::YouTube => app.yt_selected = 0,
-            SourceTab::SoundCloud => app.sc_selected = 0,
+            SourceTab::SoundCloud => {
+                app.sc_selected = 0;
+                app.sc_detail_wait_since = std::time::Instant::now();
+            }
             SourceTab::Radio => app.radio_selected = 0,
         },
         KeyCode::End => match app.active_tab {
@@ -201,8 +210,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             SourceTab::YouTube if !app.yt_items.is_empty() => {
                 app.yt_selected = app.yt_items.len() - 1;
             }
-            SourceTab::SoundCloud if !app.sc_items.is_empty() => {
-                app.sc_selected = app.sc_items.len() - 1;
+            SourceTab::SoundCloud if app.sc_display_len() > 0 => {
+                app.sc_selected = app.sc_display_len() - 1;
+                app.sc_detail_wait_since = std::time::Instant::now();
+                app.maybe_load_more_sc();
             }
             SourceTab::Radio if !app.radio_stations.is_empty() => {
                 app.radio_selected = app.radio_stations.len() - 1;
@@ -232,7 +243,8 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('v') | KeyCode::Char('V') => app.cycle_cover_mode(),
         KeyCode::Char('g') | KeyCode::Char('G') => app.cycle_glyph_palette(),
         KeyCode::Char('e') | KeyCode::Char('E') => app.cycle_visualizer_mode(),
-        KeyCode::Char('d') | KeyCode::Char('D') => app.download_selected_yt(),
+        KeyCode::Char('d') => app.download_selected_yt(),
+        KeyCode::Char('D') => app.download_current_context(),
         KeyCode::Char('i') | KeyCode::Char('I') => {
             if matches!(app.active_tab, SourceTab::YouTube | SourceTab::SoundCloud)
                 && !app.yt_dlp_available

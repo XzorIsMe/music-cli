@@ -129,7 +129,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_help_overlay(frame: &mut Frame, area: Rect) {
-    let popup = centered_rect(64, 68, area);
+    let popup = centered_rect(66, 78, area);
     frame.render_widget(Clear, popup);
     let rule = "─".repeat(popup.width as usize);
     let dim = Style::default().fg(Color::Rgb(110, 118, 132));
@@ -153,7 +153,9 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect) {
         Line::from("  l                 раскладка zen (обложка+текст / башни / обложка|текст)"),
         Line::from("  v / g / e         обложка (диск/3d/статика) · ascii/hd · eq/орбита"),
         Line::from("  1 / 2 / 3 / 4     локальные / youtube / soundcloud / радио"),
-        Line::from("  d / b / i         скачать с youtube и soundcloud / ★ радио / установить yt-dlp"),
+        Line::from("  d / D             скачать трек / весь плейлист SoundCloud"),
+        Line::from("  b / i             ★ радио / установить yt-dlp"),
+        Line::from("  esc / backspace   выйти из плейлиста SoundCloud к результатам"),
         #[cfg(windows)]
         Line::from("  o                 настройки (выбор ЦАП / WASAPI Shared & Exclusive)"),
         #[cfg(not(windows))]
